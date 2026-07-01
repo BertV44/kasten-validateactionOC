@@ -250,6 +250,139 @@ via `VERIFY_PERCENT`, `MAX_CONCURRENCY`, `TIMEOUT_SECONDS`, and
 
 ---
 
+## Scheduling from an external host (crontab / external scheduler)
+
+If you'd rather run the script from a bastion, a management VM, or an existing
+scheduler (cron, systemd timers, Rundeck, Jenkins, AWX, Control-M, …) instead of
+an in-cluster CronJob, the only requirements on that host are:
+
+- `bash` **4.3+**, `oc` or `kubectl`, and `jq` installed
+- a **kubeconfig** whose credentials carry the RBAC from
+  [`deploy/rbac.yaml`](deploy/rbac.yaml)
+
+### Get a long-lived kubeconfig for the ServiceAccount
+
+Reuse the least-privilege ServiceAccount so the host isn't granted more than the
+job needs:
+
+```bash
+kubectl apply -f deploy/rbac.yaml
+
+# Mint a token (adjust duration to your policy; some clusters cap it)
+TOKEN=$(kubectl -n kasten-io create token kasten-validate --duration=24h)
+APISERVER=$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}')
+
+# Build a standalone kubeconfig for the scheduler host
+kubectl config set-cluster k10 --server="$APISERVER" \
+  --certificate-authority=/path/to/ca.crt --embed-certs=true \
+  --kubeconfig=/etc/kasten-validate/kubeconfig
+kubectl config set-credentials kasten-validate --token="$TOKEN" \
+  --kubeconfig=/etc/kasten-validate/kubeconfig
+kubectl config set-context k10 --cluster=k10 --user=kasten-validate \
+  --kubeconfig=/etc/kasten-validate/kubeconfig
+kubectl config use-context k10 --kubeconfig=/etc/kasten-validate/kubeconfig
+```
+
+> Tokens are time-bound. For unattended long-term scheduling, either refresh the
+> token before it expires (a bound ServiceAccount token Secret, or a small
+> pre-run renewal step) or use the kubeconfig your platform already rotates.
+
+### Wrapper script
+
+`cron` runs with a minimal environment (no interactive `PATH`, no shell profile),
+so set everything explicitly and capture output. Save as
+`/usr/local/bin/run-kasten-validate.sh`:
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+
+export PATH=/usr/local/bin:/usr/bin:/bin          # ensure oc/kubectl/jq resolve
+export KUBECONFIG=/etc/kasten-validate/kubeconfig
+
+# Tunables
+export VERIFY_PERCENT=50
+export MAX_CONCURRENCY=4
+export SKIP_NON_VALIDATABLE=true
+
+TS=$(date +%Y%m%d-%H%M%S)
+LOG_DIR=/var/log/kasten-validate
+REPORT_DIR=/var/lib/kasten-validate/reports
+mkdir -p "$LOG_DIR" "$REPORT_DIR"
+
+/usr/local/bin/validateaction.sh --all \
+  -o json --report "$REPORT_DIR/report-$TS.json" \
+  > "$LOG_DIR/run-$TS.log" 2>&1
+rc=$?
+
+# Retain the latest report and prune old ones (keep 30 days)
+ln -sf "report-$TS.json" "$REPORT_DIR/latest.json"
+find "$REPORT_DIR" -name 'report-*.json' -mtime +30 -delete
+find "$LOG_DIR"    -name 'run-*.log'     -mtime +30 -delete
+
+exit $rc   # 0=all passed, 1=failures, 3=timeout, 4=no restore points
+```
+
+Make it executable: `chmod +x /usr/local/bin/run-kasten-validate.sh`.
+
+### crontab entry
+
+```cron
+# Nightly at 02:00. MAILTO delivers stderr/exit-failure mails if your MTA is set.
+MAILTO=backup-admins@example.com
+0 2 * * * /usr/local/bin/run-kasten-validate.sh
+```
+
+`crontab -e` for a user, or drop a file in `/etc/cron.d/` (add the run user as the
+6th field there). Because the wrapper propagates the script's exit code, cron/MTA
+will surface a non-zero run.
+
+### systemd timer (alternative to cron)
+
+`/etc/systemd/system/kasten-validate.service`:
+
+```ini
+[Unit]
+Description=Kasten backup validation
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/run-kasten-validate.sh
+User=kasten
+```
+
+`/etc/systemd/system/kasten-validate.timer`:
+
+```ini
+[Unit]
+Description=Nightly Kasten backup validation
+
+[Timer]
+OnCalendar=*-*-* 02:00:00
+Persistent=true          # catch up if the host was down at the scheduled time
+
+[Install]
+WantedBy=timers.target
+```
+
+Enable with `systemctl enable --now kasten-validate.timer`. Inspect runs with
+`systemctl status kasten-validate.service` and `journalctl -u kasten-validate`.
+
+### External schedulers (Rundeck / Jenkins / AWX / Control-M)
+
+Point the job at the wrapper (or call `validateaction.sh` directly) and let the
+scheduler key off the **exit code** and archive the **JSON report** as a build
+artifact:
+
+- **Exit codes** drive job status: `0` success, `1` validation failures, `3`
+  timeout, `4` no RestorePoints (see [Exit Codes](#exit-codes)).
+- **`--report FILE`** (or `-o json` on stdout) gives a machine-readable artifact
+  to attach, parse for notifications, or feed a dashboard.
+- Set `concurrencyPolicy`/"skip if already running" in the scheduler so two runs
+  never overlap (mirrors the CronJob's `Forbid`).
+
+---
+
 ## Alerting Integration
 
 ### Prometheus / AlertManager
