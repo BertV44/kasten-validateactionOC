@@ -310,10 +310,10 @@ LOG_DIR=/var/log/kasten-validate
 REPORT_DIR=/var/lib/kasten-validate/reports
 mkdir -p "$LOG_DIR" "$REPORT_DIR"
 
+rc=0
 /usr/local/bin/validateaction.sh --all \
   -o json --report "$REPORT_DIR/report-$TS.json" \
-  > "$LOG_DIR/run-$TS.log" 2>&1
-rc=$?
+  > "$LOG_DIR/run-$TS.log" 2>&1 || rc=$?
 
 # Retain the latest report and prune old ones (keep 30 days)
 ln -sf "report-$TS.json" "$REPORT_DIR/latest.json"

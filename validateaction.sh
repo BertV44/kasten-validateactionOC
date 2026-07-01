@@ -440,6 +440,10 @@ process_one_ns() {
 
     local details_json
     details_json=$(get_validation_details "$va")
+    if ! jq -e . >/dev/null 2>&1 <<< "$details_json"; then
+        log_warn "[$ns] details endpoint returned a non-JSON body; treating as empty"
+        details_json='{}'
+    fi
 
     # Determine final state
     local error_count
@@ -664,7 +668,7 @@ main() {
         exit 4
     fi
     if [[ "$failed" -gt 0 ]]; then
-        [[ "$had_timeout" -gt 0 && "$failed" -eq "$had_timeout" ]] && exit 3
+        [[ "$passed" -eq 0 && "$had_timeout" -gt 0 && "$failed" -eq "$had_timeout" ]] && exit 3
         exit 1
     fi
     exit 0

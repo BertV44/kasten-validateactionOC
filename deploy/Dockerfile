@@ -34,6 +34,10 @@ RUN set -eux; \
     if [ "$JQ_MODE" = "dnf" ]; then \
         microdnf install -y jq && microdnf clean all; \
     else \
+        if [ ! -f /tmp/deploy/jq ]; then \
+            echo "ERROR: JQ_MODE=vendored but deploy/jq is missing. Fetch the static jq binary first (see the README air-gapped section) or build with --build-arg JQ_MODE=dnf." >&2; \
+            exit 1; \
+        fi; \
         install -m 0755 /tmp/deploy/jq /usr/local/bin/jq; \
     fi; \
     rm -rf /tmp/deploy; \
