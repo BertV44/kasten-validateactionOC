@@ -1,15 +1,43 @@
-# Recommended production path: bake the script and its dependencies into an
-# immutable image instead of downloading them at runtime.
+# Air-gapped build.
 #
-#   docker build -t your-registry/kasten-validate:3.0.0 -f deploy/Dockerfile .
-#   docker push your-registry/kasten-validate:3.0.0
+# Nothing is fetched from the internet at run time. For disconnected clusters,
+# prepare this image on a host that can reach your INTERNAL mirror registry
+# (not the public internet), then push it to that same registry.
 #
-# The base image already ships `oc` (and `kubectl` compatibility). We only add
-# jq. bash on this image is >= 4.4, satisfying the script's 4.3+ requirement.
-FROM quay.io/openshift/origin-cli:4.16
+#   # 1. Point the base image at your mirror (mirror it once with skopeo):
+#   #    skopeo copy docker://quay.io/openshift/origin-cli:4.16 \
+#   #      docker://internal-registry.example.com/openshift/origin-cli:4.16
+#   # 2. Build against the mirror and (optionally) a vendored jq binary:
+#   docker build \
+#     --build-arg BASE_IMAGE=internal-registry.example.com/openshift/origin-cli:4.16 \
+#     --build-arg JQ_MODE=vendored \
+#     -t internal-registry.example.com/kasten-validate:3.0.0 \
+#     -f deploy/Dockerfile .
+#   docker push internal-registry.example.com/kasten-validate:3.0.0
+#
+# JQ_MODE:
+#   vendored  (default) - copy a jq binary from the build context (deploy/jq).
+#             Download it once on a connected host, drop it at deploy/jq.
+#             This makes the build itself fully offline.
+#   dnf       - install jq via the base image's package repos. Only works if the
+#             builder can reach those repos (e.g. a connected/mirror host).
 
+ARG BASE_IMAGE=quay.io/openshift/origin-cli:4.16
+FROM ${BASE_IMAGE}
+
+ARG JQ_MODE=vendored
 USER root
-RUN microdnf install -y jq && microdnf clean all
+
+# Bring the deploy/ dir (which may contain a vendored jq binary) into the image.
+COPY deploy/ /tmp/deploy/
+RUN set -eux; \
+    if [ "$JQ_MODE" = "dnf" ]; then \
+        microdnf install -y jq && microdnf clean all; \
+    else \
+        install -m 0755 /tmp/deploy/jq /usr/local/bin/jq; \
+    fi; \
+    rm -rf /tmp/deploy; \
+    jq --version
 
 COPY validateaction.sh /usr/local/bin/validateaction.sh
 RUN chmod +x /usr/local/bin/validateaction.sh

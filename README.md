@@ -175,11 +175,11 @@ stdout; all logs go to stderr, so it is safe to pipe:
 
 ---
 
-## Deployment
+## Deployment (air-gapped)
 
-Manifests live in [`deploy/`](deploy/) and follow a **bake-then-run** model — no
-runtime downloads from the internet, reproducible, and compatible with air-gapped
-or network-restricted clusters.
+Manifests live in [`deploy/`](deploy/) and follow a **bake-then-run** model built
+for **disconnected / air-gapped clusters**: the workload pulls only from your
+internal registry and makes **no internet access at run time**.
 
 ### 1. Apply least-privilege RBAC
 
@@ -187,32 +187,66 @@ or network-restricted clusters.
 kubectl apply -f deploy/rbac.yaml
 ```
 
-This creates a dedicated `kasten-validate` ServiceAccount with a ClusterRole scoped
-to exactly what the script needs (read RestorePoints/namespaces, manage
+Creates a dedicated `kasten-validate` ServiceAccount with a ClusterRole scoped to
+exactly what the script needs (read RestorePoints/namespaces, manage
 ValidateActions). It does **not** reuse the broad `k10-k10` service account.
 
-### 2. Build and push the image
+### 2. Mirror the base image into your internal registry
+
+Do this once, from a host that can reach the mirror (bastion / mirror host):
 
 ```bash
-docker build -t your-registry/kasten-validate:3.0.0 -f deploy/Dockerfile .
-docker push your-registry/kasten-validate:3.0.0
+skopeo copy docker://quay.io/openshift/origin-cli:4.16 \
+  docker://internal-registry.example.com/openshift/origin-cli:4.16
 ```
 
-The image bakes in `validateaction.sh`, `oc`/`kubectl`, `jq`, and bash 4.3+.
-(If you cannot build an image, [`deploy/cronjob.yaml`](deploy/cronjob.yaml) includes
-a ConfigMap-based variant.)
+### 3. Build the image (fully offline-capable)
 
-### 3. Schedule the CronJob
+`jq` is **vendored** into the image rather than installed over the network. Fetch
+the static binary once on a connected host and drop it at `deploy/jq`:
 
-Edit the image reference in [`deploy/cronjob.yaml`](deploy/cronjob.yaml), then:
+```bash
+# on a connected host, once:
+curl -sLo deploy/jq https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-linux-amd64
+chmod +x deploy/jq
+```
+
+Then build against the mirrored base image and push to the internal registry:
+
+```bash
+docker build \
+  --build-arg BASE_IMAGE=internal-registry.example.com/openshift/origin-cli:4.16 \
+  --build-arg JQ_MODE=vendored \
+  -t internal-registry.example.com/kasten-validate:3.0.0 \
+  -f deploy/Dockerfile .
+docker push internal-registry.example.com/kasten-validate:3.0.0
+```
+
+> If your builder can reach package repos, use `--build-arg JQ_MODE=dnf` and skip
+> the vendored binary. If the build host itself is offline, build elsewhere and
+> transfer with `docker save | docker load` (or `skopeo copy`) into the registry.
+
+The image bakes in `validateaction.sh`, `oc`/`kubectl`, `jq`, and bash 4.3+ — no
+runtime downloads, reproducible.
+
+### 4. Schedule the CronJob
+
+Set the `image` reference (and `imagePullSecrets`, if required) in
+[`deploy/cronjob.yaml`](deploy/cronjob.yaml) to your internal registry, then:
 
 ```bash
 kubectl apply -f deploy/cronjob.yaml
 ```
 
-Runs nightly, validates every namespace in parallel, and writes a JSON report to
-`/reports/latest.json`. Tune via `VERIFY_PERCENT`, `MAX_CONCURRENCY`,
-`TIMEOUT_SECONDS`, and `SKIP_NON_VALIDATABLE` env vars.
+`imagePullPolicy: IfNotPresent` avoids re-pulls. Runs nightly, validates every
+namespace in parallel, and writes a JSON report to `/reports/latest.json`. Tune
+via `VERIFY_PERCENT`, `MAX_CONCURRENCY`, `TIMEOUT_SECONDS`, and
+`SKIP_NON_VALIDATABLE` env vars.
+
+> **Air-gap checklist:** ✅ base image mirrored internally · ✅ `jq` vendored (no
+> `curl`/`microdnf` at run time) · ✅ image pulled from internal registry ·
+> ✅ script has no outbound network calls — it only talks to the in-cluster
+> Kubernetes API via `oc`/`kubectl`.
 
 ---
 

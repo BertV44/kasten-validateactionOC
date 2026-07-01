@@ -1,11 +1,9 @@
-# Scheduled, at-scale backup validation.
+# Scheduled, at-scale backup validation for AIR-GAPPED / disconnected clusters.
 #
-# This manifest runs the script from a baked image (see deploy/Dockerfile) — no
-# runtime downloads, reproducible, and network-isolation friendly. Replace the
-# image reference with the one you built and pushed.
-#
-# If you cannot build an image, use the ConfigMap variant at the bottom of this
-# file instead of the container `image` + `command`.
+# The container pulls ONLY from your internal registry and makes no internet
+# access at run time. Build and mirror the image first (see deploy/Dockerfile
+# and the "Air-gapped clusters" section of the README), then set `image` below
+# to your internal registry reference.
 ---
 apiVersion: batch/v1
 kind: CronJob
@@ -25,13 +23,18 @@ spec:
         spec:
           serviceAccountName: kasten-validate
           restartPolicy: Never
+          # Pull secret for the internal registry (uncomment if required).
+          # imagePullSecrets:
+          #   - name: internal-registry
           securityContext:
             runAsNonRoot: true
             seccompProfile:
               type: RuntimeDefault
           containers:
             - name: validate
-              image: your-registry/kasten-validate:3.0.0
+              # MUST be an image on your internal registry (no public pulls).
+              image: internal-registry.example.com/kasten-validate:3.0.0
+              imagePullPolicy: IfNotPresent
               args: ["--all", "-o", "json", "--report", "/reports/latest.json"]
               env:
                 - name: VERIFY_PERCENT
@@ -55,30 +58,3 @@ spec:
           volumes:
             - name: reports
               emptyDir: {}
----
-# --- ConfigMap variant (no custom image required) --------------------------
-# Create the ConfigMap from the script, then swap the container spec above for
-# the commented block below.
-#
-#   kubectl -n kasten-io create configmap kasten-validate-script \
-#     --from-file=validateaction.sh=validateaction.sh
-#
-#   containers:
-#     - name: validate
-#       image: quay.io/openshift/origin-cli:4.16
-#       command: ["/bin/bash", "/scripts/validateaction.sh"]
-#       args: ["--all", "-o", "json", "--report", "/reports/latest.json"]
-#       volumeMounts:
-#         - name: script
-#           mountPath: /scripts
-#         - name: reports
-#           mountPath: /reports
-#   volumes:
-#     - name: script
-#       configMap:
-#         name: kasten-validate-script
-#     - name: reports
-#       emptyDir: {}
-#
-# NOTE: the origin-cli image does not ship jq. With the ConfigMap variant you
-# must either use a base image that includes jq, or prepend an install step.
