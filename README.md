@@ -39,7 +39,7 @@ This script creates one or more `ValidateAction` CRs, monitors them to completio
 | Component | Description |
 |-----------|-------------|
 | **bash 4.3+** | Required for `mapfile` and the `wait -n` worker pool |
-| **oc** or **kubectl** | CLI tool authenticated with the cluster |
+| **oc** or **kubectl** | CLI authenticated with the cluster. On **OpenShift**, `kubectl` may be restricted by policy — `oc` is preferred (auto-selected) and can be forced with `KUBE_CLI=oc` |
 | **jq** | JSON parsing utility (required) |
 | **column** | For clean tabular output (optional) |
 | **Kasten K10** | Installed in the cluster (RestorePoint & ValidateAction CRDs) |
@@ -151,6 +151,7 @@ stdout; all logs go to stderr, so it is safe to pipe:
 
 | Variable | Default | Description |
 |----------|---------|-------------|
+| `KUBE_CLI` | _(auto)_ | Force the CLI (`oc` or `kubectl`). Empty = auto-detect, preferring `oc`. Set `oc` on OpenShift where `kubectl` may be restricted |
 | `KASTEN_NAMESPACE` | `kasten-io` | Namespace where Kasten K10 is installed |
 | `VERIFY_PERCENT` | `100` | Percentage of files to verify (1-100) |
 | `TIMEOUT_SECONDS` | `3600` | Maximum time to wait per validation |
@@ -443,6 +444,7 @@ fi
 | `ValidateAction stuck` | Large dataset or slow storage | Increase `--timeout` |
 | `CRDs not found` | Kasten K10 not installed | Verify with `kubectl get crds \| grep kasten` |
 | `Permission denied` | Missing RBAC | Check service account permissions |
+| `error: ... forbidden` with kubectl on OpenShift | `kubectl` restricted by cluster policy | Use `oc` (install it) or set `KUBE_CLI=oc`; the script auto-prefers `oc` and warns when it detects OpenShift under `kubectl` |
 | `Timeout exceeded` | Validation taking too long | Increase `TIMEOUT_SECONDS` or reduce `VERIFY_PERCENT` |
 
 ### Debug Mode

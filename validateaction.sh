@@ -23,6 +23,7 @@ readonly VERSION="3.0.0"
 readonly SCRIPT_NAME="${0##*/}"
 
 # Defaults
+: "${KUBE_CLI:=}"                   # force a specific CLI (oc|kubectl); auto-detect if empty
 : "${KASTEN_NAMESPACE:=kasten-io}"
 : "${VERIFY_PERCENT:=100}"
 : "${TIMEOUT_SECONDS:=3600}"        # 1 hour default timeout
@@ -147,7 +148,15 @@ check_dependencies() {
         exit 2
     fi
 
-    if command -v oc &>/dev/null; then
+    # CLI selection. On OpenShift, `kubectl` may be restricted by policy, so `oc`
+    # is preferred. Set KUBE_CLI=oc (or kubectl) to force a specific client.
+    if [[ -n "$KUBE_CLI" ]]; then
+        if ! command -v "$KUBE_CLI" &>/dev/null; then
+            log_error "KUBE_CLI='$KUBE_CLI' was requested but is not on PATH"
+            exit 2
+        fi
+        CMD="$KUBE_CLI"
+    elif command -v oc &>/dev/null; then
         CMD="oc"
     elif command -v kubectl &>/dev/null; then
         CMD="kubectl"
@@ -164,6 +173,13 @@ check_dependencies() {
     if [[ ${#missing[@]} -gt 0 ]]; then
         log_error "Missing required dependencies: ${missing[*]}"
         exit 2
+    fi
+
+    # Auto-selection already prefers oc, so CMD is only kubectl when oc is absent
+    # or KUBE_CLI=kubectl was forced. On OpenShift, kubectl may be blocked by
+    # policy, so warn if we detect an OpenShift cluster while using kubectl.
+    if [[ "$CMD" == "kubectl" ]] && $CMD api-versions 2>/dev/null | grep -q '\.openshift\.io'; then
+        log_warn "OpenShift detected while using 'kubectl'. kubectl may be unauthorized on this cluster; 'oc' is the supported client. Install oc or set KUBE_CLI=oc if commands fail with authorization errors."
     fi
 
     log_debug "Using CLI: $CMD | jq: $(jq --version 2>/dev/null || echo unknown)"
