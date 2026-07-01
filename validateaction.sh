@@ -630,7 +630,7 @@ main() {
         fi
         process_one_ns "$NAMESPACE" "$SPECIFIED_RESTOREPOINT"
     else
-        log_info "🎲 Selecting random namespace with RestorePoints..."
+        log_info "Selecting a random namespace with RestorePoints..."
         NAMESPACE=$(select_random_namespace)
         log_info "Selected namespace: $NAMESPACE"
         process_one_ns "$NAMESPACE" "$SPECIFIED_RESTOREPOINT"
