@@ -445,17 +445,24 @@ process_one_ns() {
         details_json='{}'
     fi
 
-    # Determine final state
-    local error_count
+    # Determine final state. A "Complete" verdict is only trusted when the
+    # details payload actually contains status.actionDetails; otherwise the
+    # result could not be confirmed (unreadable/empty body) and, since a false
+    # "pass" is the worst outcome for a backup tool, we conservatively fail.
+    local error_count details_confirmed
     error_count=$(jq -r '.status.actionDetails.errorCount // 0' <<< "$details_json" 2>/dev/null || echo 0)
+    details_confirmed=$(jq -r 'if (.status.actionDetails) then "true" else "false" end' <<< "$details_json" 2>/dev/null || echo "false")
 
     local final_state
     if [[ $wait_rc -eq 3 ]]; then
         final_state="Timeout"
-    elif [[ "$wait_state" == "Complete" && "$error_count" -eq 0 ]]; then
+    elif [[ "$wait_state" == "Complete" && "$error_count" -eq 0 && "$details_confirmed" == "true" ]]; then
         final_state="Complete"
     else
         final_state="Failed"
+        if [[ "$wait_state" == "Complete" && "$details_confirmed" != "true" ]]; then
+            log_warn "[$ns] state=Complete but validation details were unreadable; verdict could not be confirmed -> Failed"
+        fi
     fi
 
     emit_result "$ns" "$rp" "$va" "$final_state" "$duration" "$details_json"
