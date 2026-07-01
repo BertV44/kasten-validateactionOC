@@ -1,0 +1,84 @@
+# Scheduled, at-scale backup validation.
+#
+# This manifest runs the script from a baked image (see deploy/Dockerfile) — no
+# runtime downloads, reproducible, and network-isolation friendly. Replace the
+# image reference with the one you built and pushed.
+#
+# If you cannot build an image, use the ConfigMap variant at the bottom of this
+# file instead of the container `image` + `command`.
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: kasten-validate
+  namespace: kasten-io
+spec:
+  schedule: "0 2 * * *"          # nightly at 02:00
+  concurrencyPolicy: Forbid       # never overlap two validation runs
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 5
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 10800  # hard ceiling for the whole run (3h)
+      template:
+        spec:
+          serviceAccountName: kasten-validate
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: validate
+              image: your-registry/kasten-validate:3.0.0
+              args: ["--all", "-o", "json", "--report", "/reports/latest.json"]
+              env:
+                - name: VERIFY_PERCENT
+                  value: "50"          # sample 50% of files to bound runtime
+                - name: TIMEOUT_SECONDS
+                  value: "3600"        # per-namespace timeout
+                - name: MAX_CONCURRENCY
+                  value: "4"           # parallel validations
+                - name: SKIP_NON_VALIDATABLE
+                  value: "true"        # non-Filesystem RPs -> Skipped, not Failed
+              volumeMounts:
+                - name: reports
+                  mountPath: /reports
+              resources:
+                requests:
+                  cpu: 100m
+                  memory: 128Mi
+                limits:
+                  cpu: "1"
+                  memory: 512Mi
+          volumes:
+            - name: reports
+              emptyDir: {}
+---
+# --- ConfigMap variant (no custom image required) --------------------------
+# Create the ConfigMap from the script, then swap the container spec above for
+# the commented block below.
+#
+#   kubectl -n kasten-io create configmap kasten-validate-script \
+#     --from-file=validateaction.sh=validateaction.sh
+#
+#   containers:
+#     - name: validate
+#       image: quay.io/openshift/origin-cli:4.16
+#       command: ["/bin/bash", "/scripts/validateaction.sh"]
+#       args: ["--all", "-o", "json", "--report", "/reports/latest.json"]
+#       volumeMounts:
+#         - name: script
+#           mountPath: /scripts
+#         - name: reports
+#           mountPath: /reports
+#   volumes:
+#     - name: script
+#       configMap:
+#         name: kasten-validate-script
+#     - name: reports
+#       emptyDir: {}
+#
+# NOTE: the origin-cli image does not ship jq. With the ConfigMap variant you
+# must either use a base image that includes jq, or prepend an install step.

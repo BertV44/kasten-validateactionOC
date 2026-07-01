@@ -1,0 +1,39 @@
+# Least-privilege RBAC for the ValidateAction automation.
+# Grants only what validateaction.sh needs, cluster-wide (it discovers
+# RestorePoints across all namespaces and creates ValidateActions in kasten-io).
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kasten-validate
+  namespace: kasten-io
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: kasten-validate
+rules:
+  # Discover namespaces and their RestorePoints
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["get", "list"]
+  - apiGroups: ["apps.kio.kasten.io"]
+    resources: ["restorepoints"]
+    verbs: ["get", "list"]
+  # Manage ValidateActions and read their details subresource
+  - apiGroups: ["actions.kio.kasten.io"]
+    resources: ["validateactions", "validateactions/details"]
+    verbs: ["create", "get", "list", "watch", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: kasten-validate
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: kasten-validate
+subjects:
+  - kind: ServiceAccount
+    name: kasten-validate
+    namespace: kasten-io

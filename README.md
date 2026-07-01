@@ -6,7 +6,9 @@ A production-ready Bash script to automate validation of **Kasten K10 RestorePoi
 
 The `ValidateAction` resource (introduced in Kasten 8.0.5 – see [Kasten Docs](https://docs.kasten.io/latest/api/actions#api-validate-action)) validates backup data and metadata associated with a given Restore Point. Restore points exported using Filesystem mode can use the validate action to check the volume data exported for that restore point.
 
-This script creates a `ValidateAction` CR, monitors it to completion, and reports detailed results.
+This script creates one or more `ValidateAction` CRs, monitors them to completion (in parallel for large fleets), and reports detailed results as human-readable text or machine-readable JSON — designed for scheduled, at-scale validation.
+
+> **Note:** ValidateAction only supports RestorePoints **exported in Filesystem mode**. Validating any other RestorePoint fails with `found 0 of the N requested snapshot IDs to verify`. Use `--skip-non-validatable` (or `SKIP_NON_VALIDATABLE=true`) to report those as *Skipped* instead of *Failed* in fleet-wide runs.
 
 ---
 
@@ -15,8 +17,11 @@ This script creates a `ValidateAction` CR, monitors it to completion, and report
 | Feature | Description |
 |---------|-------------|
 | **Namespace Selection** | Specific, random (with smart filtering), or all namespaces |
+| **Parallel Execution** | Bounded worker pool validates many namespaces concurrently (`--concurrency`) |
+| **JSON Output & Reports** | `--output json` / `--report FILE` for ingestion, dashboards, and alerting |
 | **RestorePoint Selection** | Latest automatic or specific by name |
-| **Timeout Handling** | Configurable timeout prevents infinite hangs |
+| **Non-Filesystem Handling** | Optionally classify non-validatable RestorePoints as *Skipped* |
+| **Timeout Handling** | Configurable per-validation timeout prevents infinite hangs |
 | **Signal Handling** | Graceful cleanup on SIGINT/SIGTERM |
 | **Retry Logic** | Automatic retries for transient API failures |
 | **Dry-Run Mode** | Preview actions without executing |
@@ -33,8 +38,9 @@ This script creates a `ValidateAction` CR, monitors it to completion, and report
 
 | Component | Description |
 |-----------|-------------|
+| **bash 4.3+** | Required for `mapfile` and the `wait -n` worker pool |
 | **oc** or **kubectl** | CLI tool authenticated with the cluster |
-| **jq** | JSON parsing utility |
+| **jq** | JSON parsing utility (required) |
 | **column** | For clean tabular output (optional) |
 | **Kasten K10** | Installed in the cluster (RestorePoint & ValidateAction CRDs) |
 
@@ -50,10 +56,14 @@ Your user or service account must have permissions to:
 
 ## Installation
 
+Local / ad-hoc use:
+
 ```bash
-curl -sLO https://raw.githubusercontent.com/YOUR_REPO/kasten-validateaction/main/validateaction.sh
 chmod +x validateaction.sh
+./validateaction.sh --help
 ```
+
+For scheduled in-cluster use, see [Deployment](#deployment) and the manifests in [`deploy/`](deploy/).
 
 ---
 
@@ -69,10 +79,14 @@ OPTIONS:
     -n, --dry-run           Show what would be done without executing
     -r, --restorepoint RP   Validate a specific RestorePoint (by name)
     -p, --percent PCT       Percentage of files to verify (1-100, default: 100)
-    -t, --timeout SECS      Timeout in seconds (default: 3600)
+    -t, --timeout SECS      Timeout in seconds per validation (default: 3600)
     -k, --kasten-ns NS      Kasten namespace (default: kasten-io)
-    --no-cleanup            Don't delete ValidateAction on success
-    --all                   Validate all namespaces with RestorePoints
+    -c, --concurrency N     Max parallel validations in --all mode (default: 4)
+    -o, --output FORMAT     Output format: text or json (default: text)
+        --report FILE       Write aggregated JSON report to FILE
+        --skip-non-validatable  Report non-Filesystem RestorePoints as Skipped
+        --no-cleanup        Don't delete ValidateAction on success
+        --all               Validate the latest RestorePoint of every namespace
 ```
 
 ### Examples
@@ -87,8 +101,14 @@ OPTIONS:
 # Specific RestorePoint
 ./validateaction.sh -r rp-abc123 wordpress
 
-# Validate all namespaces
-./validateaction.sh --all
+# Validate all namespaces, 8 in parallel
+./validateaction.sh --all -c 8
+
+# Fleet-wide run with a machine-readable report
+./validateaction.sh --all -o json --report /tmp/validation.json
+
+# Skip (rather than fail) non-Filesystem RestorePoints at scale
+./validateaction.sh --all --skip-non-validatable
 
 # Dry-run with verbose output
 ./validateaction.sh -n -v wordpress
@@ -100,6 +120,31 @@ OPTIONS:
 VERIFY_PERCENT=50 TIMEOUT_SECONDS=1800 ./validateaction.sh
 ```
 
+### JSON output
+
+With `-o json` (or `--report FILE`) the script emits an aggregated document on
+stdout; all logs go to stderr, so it is safe to pipe:
+
+```json
+{
+  "timestamp": "2026-07-01T02:00:12Z",
+  "summary": { "total": 12, "passed": 10, "failed": 1, "skipped": 1 },
+  "results": [
+    {
+      "namespace": "wordpress",
+      "restorePoint": "rp-abc123",
+      "validateAction": "validate-wordpress-x9f2",
+      "state": "Complete",
+      "verifyFilesPercent": 50,
+      "durationSeconds": 42,
+      "errorCount": 0,
+      "volumes": [ { "appName": "wordpress", "volumeName": "data-0", "errCount": 0, "readFileCount": 128, "readBytes": 10485760 } ],
+      "errors": []
+    }
+  ]
+}
+```
+
 ---
 
 ## Environment Variables
@@ -108,9 +153,11 @@ VERIFY_PERCENT=50 TIMEOUT_SECONDS=1800 ./validateaction.sh
 |----------|---------|-------------|
 | `KASTEN_NAMESPACE` | `kasten-io` | Namespace where Kasten K10 is installed |
 | `VERIFY_PERCENT` | `100` | Percentage of files to verify (1-100) |
-| `TIMEOUT_SECONDS` | `3600` | Maximum time to wait for validation |
+| `TIMEOUT_SECONDS` | `3600` | Maximum time to wait per validation |
 | `POLL_INTERVAL` | `5` | Seconds between status checks |
-| `EXCLUDE_NS_PATTERN` | `^(kube-\|openshift-\|default$\|kasten-io$)` | Regex for namespaces to exclude from random selection |
+| `MAX_CONCURRENCY` | `4` | Parallel validations in `--all` mode |
+| `SKIP_NON_VALIDATABLE` | `false` | Report non-Filesystem RestorePoints as *Skipped* |
+| `EXCLUDE_NS_PATTERN` | `^(kube-\|openshift-\|default$\|kasten-io$)` | Regex for namespaces to exclude from `--all` / random selection |
 | `RETRY_ATTEMPTS` | `3` | Number of API retry attempts |
 | `RETRY_DELAY` | `5` | Seconds between retries |
 
@@ -120,85 +167,58 @@ VERIFY_PERCENT=50 TIMEOUT_SECONDS=1800 ./validateaction.sh
 
 | Code | Meaning |
 |------|---------|
-| `0` | Success |
-| `1` | Validation failed or errors occurred |
+| `0` | Success (all validations passed) |
+| `1` | One or more validations failed |
 | `2` | Invalid arguments or missing dependencies |
 | `3` | Timeout exceeded |
 | `4` | No RestorePoints found |
 
 ---
 
-## Kubernetes CronJob Example
+## Deployment
 
-Run validation nightly at 2 AM:
+Manifests live in [`deploy/`](deploy/) and follow a **bake-then-run** model — no
+runtime downloads from the internet, reproducible, and compatible with air-gapped
+or network-restricted clusters.
 
-```yaml
-apiVersion: batch/v1
-kind: CronJob
-metadata:
-  name: kasten-validateaction
-  namespace: kasten-io
-spec:
-  schedule: "0 2 * * *"
-  successfulJobsHistoryLimit: 2
-  failedJobsHistoryLimit: 3
-  concurrencyPolicy: Forbid
-  jobTemplate:
-    spec:
-      backoffLimit: 0
-      activeDeadlineSeconds: 7200
-      template:
-        spec:
-          serviceAccountName: k10-k10
-          restartPolicy: Never
-          containers:
-            - name: kasten-validate
-              image: quay.io/openshift/origin-cli:latest
-              command:
-                - /bin/bash
-                - -c
-                - |
-                  set -e
-                  # Install jq if not present
-                  which jq || (curl -sLo /tmp/jq https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-linux-amd64 && chmod +x /tmp/jq && export PATH=$PATH:/tmp)
-                  
-                  # Download and run script
-                  curl -sLo /tmp/validateaction.sh https://raw.githubusercontent.com/YOUR_REPO/kasten-validateaction/main/validateaction.sh
-                  chmod +x /tmp/validateaction.sh
-                  /tmp/validateaction.sh --all
-              env:
-                - name: VERIFY_PERCENT
-                  value: "50"
-                - name: TIMEOUT_SECONDS
-                  value: "3600"
-              resources:
-                requests:
-                  cpu: 100m
-                  memory: 128Mi
-                limits:
-                  cpu: 500m
-                  memory: 256Mi
+### 1. Apply least-privilege RBAC
+
+```bash
+kubectl apply -f deploy/rbac.yaml
 ```
 
-### Single Namespace Validation
+This creates a dedicated `kasten-validate` ServiceAccount with a ClusterRole scoped
+to exactly what the script needs (read RestorePoints/namespaces, manage
+ValidateActions). It does **not** reuse the broad `k10-k10` service account.
 
-```yaml
-# ... same as above, but change the command to:
-command:
-  - /bin/bash
-  - -c
-  - |
-    set -e
-    curl -sLo /tmp/validateaction.sh https://raw.githubusercontent.com/YOUR_REPO/kasten-validateaction/main/validateaction.sh
-    chmod +x /tmp/validateaction.sh
-    /tmp/validateaction.sh wordpress  # specific namespace
+### 2. Build and push the image
+
+```bash
+docker build -t your-registry/kasten-validate:3.0.0 -f deploy/Dockerfile .
+docker push your-registry/kasten-validate:3.0.0
 ```
+
+The image bakes in `validateaction.sh`, `oc`/`kubectl`, `jq`, and bash 4.3+.
+(If you cannot build an image, [`deploy/cronjob.yaml`](deploy/cronjob.yaml) includes
+a ConfigMap-based variant.)
+
+### 3. Schedule the CronJob
+
+Edit the image reference in [`deploy/cronjob.yaml`](deploy/cronjob.yaml), then:
+
+```bash
+kubectl apply -f deploy/cronjob.yaml
+```
+
+Runs nightly, validates every namespace in parallel, and writes a JSON report to
+`/reports/latest.json`. Tune via `VERIFY_PERCENT`, `MAX_CONCURRENCY`,
+`TIMEOUT_SECONDS`, and `SKIP_NON_VALIDATABLE` env vars.
 
 ---
 
 ## Alerting Integration
 
-### Prometheus/AlertManager
+### Prometheus / AlertManager
 
 The CronJob's success/failure status can be monitored with kube-state-metrics:
 
@@ -206,7 +226,7 @@ The CronJob's success/failure status can be monitored with kube-state-metrics:
 # Alert on failed validation jobs
 - alert: KastenValidationFailed
   expr: |
-    kube_job_status_failed{job_name=~"kasten-validateaction-.*"} > 0
+    kube_job_status_failed{job_name=~"kasten-validate-.*"} > 0
   for: 5m
   labels:
     severity: warning
@@ -215,29 +235,21 @@ The CronJob's success/failure status can be monitored with kube-state-metrics:
     description: "Job {{ $labels.job_name }} has failed"
 ```
 
-### Slack Notification (via CronJob)
+### Consuming the JSON report
 
-```yaml
-command:
-  - /bin/bash
-  - -c
-  - |
-    set -e
-    /tmp/validateaction.sh --all 2>&1 | tee /tmp/output.log
-    EXIT_CODE=${PIPESTATUS[0]}
-    
-    if [ $EXIT_CODE -ne 0 ]; then
-      curl -X POST -H 'Content-type: application/json' \
-        --data "{\"text\":\"❌ Kasten validation failed. Check logs.\"}" \
-        $SLACK_WEBHOOK_URL
-    fi
-    exit $EXIT_CODE
-env:
-  - name: SLACK_WEBHOOK_URL
-    valueFrom:
-      secretKeyRef:
-        name: slack-webhook
-        key: url
+The aggregated report (`-o json` / `--report`) is easy to post-process for
+notifications or dashboards. Example: alert to Slack only on failures.
+
+```bash
+report=$(/usr/local/bin/validateaction.sh --all -o json --skip-non-validatable)
+failed=$(jq -r '.summary.failed' <<<"$report")
+
+if [[ "$failed" -gt 0 ]]; then
+  names=$(jq -r '[.results[] | select(.state=="Failed" or .state=="Timeout") | .namespace] | join(", ")' <<<"$report")
+  curl -sX POST -H 'Content-type: application/json' \
+    --data "{\"text\":\"❌ Kasten validation failed in: ${names}\"}" \
+    "$SLACK_WEBHOOK_URL"
+fi
 ```
 
 ---
@@ -286,6 +298,23 @@ kubectl delete validateaction <name> -n kasten-io
 ---
 
 ## Changelog
+
+### v3.0.0
+
+- **Fixed** critical bug where the success/failure verdict captured the results
+  table instead of the error count, corrupting the pass/fail decision
+- **Fixed** `set -e` interaction with `((counter++))` that aborted `--all` runs
+  after the first success
+- **Fixed** `verifyFilesPercent` emitted as a quoted string; now an integer per
+  the Kasten API schema
+- Added **parallel execution** with a bounded worker pool (`--concurrency` / `MAX_CONCURRENCY`)
+- Added **JSON output** (`--output json`) and **aggregated reports** (`--report FILE`)
+- Added `--skip-non-validatable` to classify non-Filesystem RestorePoints as *Skipped*
+- Added explicit `bash 4.3+` version check with a clear error
+- Added packaged deployment manifests under `deploy/` (least-privilege RBAC,
+  Dockerfile, CronJob) — removed the insecure runtime `curl`-from-GitHub pattern
+- Hardened result parsing to match the documented `status.actionDetails` schema
+- Unified single / random / all code paths through one `process_one_ns` function
 
 ### v2.0.0
 
