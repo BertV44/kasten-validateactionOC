@@ -1,9 +1,17 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # ------------------------------------------------------------
 # Script: validateaction.sh
-# Purpose: Automate validation of Kasten RestorePoints
-# Compatible with OpenShift 4.x and Kubernetes
-# Version: 2.0.0
+# Purpose: Automate validation of Kasten K10 RestorePoints at scale
+# Compatible with OpenShift 4.x and Kubernetes (requires bash 4.3+)
+# Version: 3.0.0
+# ------------------------------------------------------------
+#
+# ValidateAction (actions.kio.kasten.io/v1alpha1) validates the backup data
+# and metadata of a RestorePoint. Only RestorePoints exported in Filesystem
+# mode can be validated; validating any other RestorePoint produces a
+# "found 0 of the N requested snapshot IDs to verify" error. See --skip-non-validatable.
+#
+# Docs: https://docs.kasten.io/latest/api/actions/
 # ------------------------------------------------------------
 
 set -euo pipefail
@@ -11,10 +19,11 @@ set -euo pipefail
 # =============================================================================
 # CONFIGURATION (can be overridden via environment variables)
 # =============================================================================
-readonly VERSION="2.0.0"
+readonly VERSION="3.0.0"
 readonly SCRIPT_NAME="${0##*/}"
 
 # Defaults
+: "${KUBE_CLI:=}"                   # force a specific CLI (oc|kubectl); auto-detect if empty
 : "${KASTEN_NAMESPACE:=kasten-io}"
 : "${VERIFY_PERCENT:=100}"
 : "${TIMEOUT_SECONDS:=3600}"        # 1 hour default timeout
@@ -22,47 +31,33 @@ readonly SCRIPT_NAME="${0##*/}"
 : "${EXCLUDE_NS_PATTERN:=^(kube-|openshift-|default$|kasten-io$)}"
 : "${RETRY_ATTEMPTS:=3}"
 : "${RETRY_DELAY:=5}"
+: "${MAX_CONCURRENCY:=4}"           # parallel validations in --all mode
+: "${SKIP_NON_VALIDATABLE:=false}"  # reclassify "no snapshot IDs" failures as Skipped
 
 # Runtime variables
 VERBOSE=false
 DRY_RUN=false
 CLEANUP_ON_EXIT=true
-VALIDATE_NAME=""
 SPECIFIED_RESTOREPOINT=""
 CMD=""
+OUTPUT_FORMAT="text"                # text | json
+REPORT_FILE=""
+WORK_DIR=""
+readonly MAIN_PID=$$                 # guards cleanup against background workers
 
 # =============================================================================
-# LOGGING FUNCTIONS
+# LOGGING FUNCTIONS (all logs go to stderr; stdout is reserved for JSON output)
 # =============================================================================
 log() {
     echo "[$(date +'%Y-%m-%d %H:%M:%S')] $*" >&2
 }
 
-log_info() {
-    log "INFO: $*"
-}
-
-log_warn() {
-    log "WARN: $*"
-}
-
-log_error() {
-    log "ERROR: $*"
-}
-
-log_debug() {
-    if [[ "$VERBOSE" == "true" ]]; then
-        log "DEBUG: $*"
-    fi
-}
-
-log_success() {
-    log "✅ $*"
-}
-
-log_failure() {
-    log "❌ $*"
-}
+log_info()    { log "INFO: $*"; }
+log_warn()    { log "WARN: $*"; }
+log_error()   { log "ERROR: $*"; }
+log_success() { log "✅ $*"; }
+log_failure() { log "❌ $*"; }
+log_debug()   { [[ "$VERBOSE" == "true" ]] && log "DEBUG: $*" || true; }
 
 # =============================================================================
 # UTILITY FUNCTIONS
@@ -71,7 +66,7 @@ usage() {
     cat <<EOF
 Usage: $SCRIPT_NAME [OPTIONS] [NAMESPACE]
 
-Automate validation of Kasten K10 RestorePoints in Kubernetes/OpenShift.
+Automate validation of Kasten K10 RestorePoints in Kubernetes/OpenShift, at scale.
 
 OPTIONS:
     -h, --help              Show this help message
@@ -80,31 +75,37 @@ OPTIONS:
     -n, --dry-run           Show what would be done without executing
     -r, --restorepoint RP   Validate a specific RestorePoint (by name)
     -p, --percent PCT       Percentage of files to verify (1-100, default: $VERIFY_PERCENT)
-    -t, --timeout SECS      Timeout in seconds (default: $TIMEOUT_SECONDS)
+    -t, --timeout SECS      Timeout in seconds per validation (default: $TIMEOUT_SECONDS)
     -k, --kasten-ns NS      Kasten namespace (default: $KASTEN_NAMESPACE)
-    --no-cleanup            Don't delete ValidateAction on success
-    --all                   Validate all namespaces with RestorePoints
+    -c, --concurrency N     Max parallel validations in --all mode (default: $MAX_CONCURRENCY)
+    -o, --output FORMAT     Output format: text or json (default: $OUTPUT_FORMAT)
+        --report FILE       Write aggregated JSON report to FILE
+        --skip-non-validatable  Report non-Filesystem RestorePoints as Skipped, not Failed
+        --no-cleanup        Don't delete ValidateAction on success
+        --all               Validate the latest RestorePoint of every namespace
 
 ENVIRONMENT VARIABLES:
     KASTEN_NAMESPACE        Kasten installation namespace (default: kasten-io)
     VERIFY_PERCENT          Percentage of files to verify (default: 100)
-    TIMEOUT_SECONDS         Maximum time to wait for validation (default: 3600)
+    TIMEOUT_SECONDS         Maximum time to wait per validation (default: 3600)
     POLL_INTERVAL           Seconds between status checks (default: 5)
-    EXCLUDE_NS_PATTERN      Regex pattern for namespaces to exclude from random selection
+    MAX_CONCURRENCY         Parallel validations in --all mode (default: 4)
+    EXCLUDE_NS_PATTERN      Regex of namespaces to exclude from --all / random selection
     RETRY_ATTEMPTS          Number of API retry attempts (default: 3)
     RETRY_DELAY             Seconds between retries (default: 5)
+    SKIP_NON_VALIDATABLE    true/false: treat non-Filesystem RPs as Skipped (default: false)
 
 EXAMPLES:
-    $SCRIPT_NAME                           # Random namespace selection
-    $SCRIPT_NAME wordpress                 # Specific namespace
-    $SCRIPT_NAME -r rp-abc123 wordpress    # Specific RestorePoint
-    $SCRIPT_NAME --all                     # Validate all namespaces
-    $SCRIPT_NAME -n -v wordpress           # Dry-run with verbose output
-    VERIFY_PERCENT=50 $SCRIPT_NAME         # Verify 50% of files
+    $SCRIPT_NAME                                  # Random namespace (smoke test)
+    $SCRIPT_NAME wordpress                        # Specific namespace
+    $SCRIPT_NAME -r rp-abc123 wordpress           # Specific RestorePoint
+    $SCRIPT_NAME --all -c 8                        # All namespaces, 8 in parallel
+    $SCRIPT_NAME --all -o json --report /tmp/r.json   # Machine-readable report
+    VERIFY_PERCENT=50 $SCRIPT_NAME --all          # Verify 50% of files
 
 EXIT CODES:
-    0   Success
-    1   Validation failed or errors occurred
+    0   Success (all validations passed)
+    1   One or more validations failed
     2   Invalid arguments or missing dependencies
     3   Timeout exceeded
     4   No RestorePoints found
@@ -112,11 +113,9 @@ EXIT CODES:
 EOF
 }
 
-version() {
-    echo "$SCRIPT_NAME version $VERSION"
-}
+version() { echo "$SCRIPT_NAME version $VERSION"; }
 
-# Retry wrapper for API calls
+# Retry wrapper for transient API failures. Does not retry on RBAC/NotFound.
 retry() {
     local attempts=$RETRY_ATTEMPTS
     local delay=$RETRY_DELAY
@@ -131,7 +130,7 @@ retry() {
             sleep "$delay"
         else
             log_error "Command failed after $attempts attempts"
-            return $exit_code
+            return "$exit_code"
         fi
     done
     return 0
@@ -143,8 +142,21 @@ retry() {
 check_dependencies() {
     local missing=()
 
-    # Check for kubectl or oc
-    if command -v oc &>/dev/null; then
+    # bash 4.3+ is required for `mapfile` and `wait -n`.
+    if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 3) )); then
+        log_error "bash 4.3+ is required (found ${BASH_VERSION}). Use a newer shell/image."
+        exit 2
+    fi
+
+    # CLI selection. On OpenShift, `kubectl` may be restricted by policy, so `oc`
+    # is preferred. Set KUBE_CLI=oc (or kubectl) to force a specific client.
+    if [[ -n "$KUBE_CLI" ]]; then
+        if ! command -v "$KUBE_CLI" &>/dev/null; then
+            log_error "KUBE_CLI='$KUBE_CLI' was requested but is not on PATH"
+            exit 2
+        fi
+        CMD="$KUBE_CLI"
+    elif command -v oc &>/dev/null; then
         CMD="oc"
     elif command -v kubectl &>/dev/null; then
         CMD="kubectl"
@@ -152,49 +164,53 @@ check_dependencies() {
         missing+=("oc or kubectl")
     fi
 
-    # Check for jq
-    if ! command -v jq &>/dev/null; then
-        missing+=("jq")
-    fi
+    command -v jq &>/dev/null || missing+=("jq")
 
-    # Check for column (optional but recommended)
     if ! command -v column &>/dev/null; then
-        log_warn "'column' command not found. Output formatting may be degraded."
+        log_warn "'column' command not found. Text output formatting may be degraded."
     fi
 
     if [[ ${#missing[@]} -gt 0 ]]; then
         log_error "Missing required dependencies: ${missing[*]}"
-        log_error "Please install them and try again."
         exit 2
     fi
 
-    log_debug "Using CLI: $CMD"
-    log_debug "jq version: $(jq --version 2>/dev/null || echo 'unknown')"
+    # Auto-selection already prefers oc, so CMD is only kubectl when oc is absent
+    # or KUBE_CLI=kubectl was forced. On OpenShift, kubectl may be blocked by
+    # policy, so warn if we detect an OpenShift cluster while using kubectl.
+    if [[ "$CMD" == "kubectl" ]] && $CMD api-versions 2>/dev/null | grep -q '\.openshift\.io'; then
+        log_warn "OpenShift detected while using 'kubectl'. kubectl may be unauthorized on this cluster; 'oc' is the supported client. Install oc or set KUBE_CLI=oc if commands fail with authorization errors."
+    fi
+
+    log_debug "Using CLI: $CMD | jq: $(jq --version 2>/dev/null || echo unknown)"
 }
 
 # =============================================================================
 # INPUT VALIDATION
 # =============================================================================
 validate_inputs() {
-    # Validate VERIFY_PERCENT
-    if ! [[ "$VERIFY_PERCENT" =~ ^[0-9]+$ ]] || [[ "$VERIFY_PERCENT" -lt 1 ]] || [[ "$VERIFY_PERCENT" -gt 100 ]]; then
-        log_error "VERIFY_PERCENT must be an integer between 1 and 100 (got: $VERIFY_PERCENT)"
+    local n
+    for n in VERIFY_PERCENT TIMEOUT_SECONDS POLL_INTERVAL MAX_CONCURRENCY RETRY_ATTEMPTS; do
+        if ! [[ "${!n}" =~ ^[0-9]+$ ]]; then
+            log_error "$n must be a non-negative integer (got: ${!n})"
+            exit 2
+        fi
+    done
+
+    if [[ "$VERIFY_PERCENT" -lt 1 || "$VERIFY_PERCENT" -gt 100 ]]; then
+        log_error "VERIFY_PERCENT must be between 1 and 100 (got: $VERIFY_PERCENT)"
+        exit 2
+    fi
+    if [[ "$TIMEOUT_SECONDS" -lt 1 || "$POLL_INTERVAL" -lt 1 || "$MAX_CONCURRENCY" -lt 1 ]]; then
+        log_error "TIMEOUT_SECONDS, POLL_INTERVAL and MAX_CONCURRENCY must be >= 1"
+        exit 2
+    fi
+    if [[ "$OUTPUT_FORMAT" != "text" && "$OUTPUT_FORMAT" != "json" ]]; then
+        log_error "--output must be 'text' or 'json' (got: $OUTPUT_FORMAT)"
         exit 2
     fi
 
-    # Validate TIMEOUT_SECONDS
-    if ! [[ "$TIMEOUT_SECONDS" =~ ^[0-9]+$ ]] || [[ "$TIMEOUT_SECONDS" -lt 1 ]]; then
-        log_error "TIMEOUT_SECONDS must be a positive integer (got: $TIMEOUT_SECONDS)"
-        exit 2
-    fi
-
-    # Validate POLL_INTERVAL
-    if ! [[ "$POLL_INTERVAL" =~ ^[0-9]+$ ]] || [[ "$POLL_INTERVAL" -lt 1 ]]; then
-        log_error "POLL_INTERVAL must be a positive integer (got: $POLL_INTERVAL)"
-        exit 2
-    fi
-
-    log_debug "Inputs validated: VERIFY_PERCENT=$VERIFY_PERCENT, TIMEOUT=$TIMEOUT_SECONDS, POLL=$POLL_INTERVAL"
+    log_debug "Inputs OK: pct=$VERIFY_PERCENT timeout=$TIMEOUT_SECONDS poll=$POLL_INTERVAL concurrency=$MAX_CONCURRENCY output=$OUTPUT_FORMAT"
 }
 
 # =============================================================================
@@ -202,18 +218,15 @@ validate_inputs() {
 # =============================================================================
 cleanup() {
     local exit_code=$?
-    
-    if [[ -n "${TMP_FILE:-}" ]] && [[ -f "$TMP_FILE" ]]; then
-        rm -f "$TMP_FILE"
-        log_debug "Cleaned up temp file: $TMP_FILE"
+    # Only the main process removes the work dir; background workers must not
+    # wipe it (and their results) if they ever inherit this trap.
+    if [[ "${BASHPID:-$MAIN_PID}" != "$MAIN_PID" ]]; then
+        return
     fi
-
-    # If we have a ValidateAction and it's still running, warn about orphan
-    if [[ -n "$VALIDATE_NAME" ]] && [[ "$exit_code" -ne 0 ]]; then
-        log_warn "ValidateAction '$VALIDATE_NAME' may still exist in namespace '$KASTEN_NAMESPACE'"
-        log_warn "To clean up manually: $CMD delete validateaction.actions.kio.kasten.io $VALIDATE_NAME -n $KASTEN_NAMESPACE"
+    if [[ -n "$WORK_DIR" && -d "$WORK_DIR" ]]; then
+        rm -rf "$WORK_DIR"
+        log_debug "Cleaned up work dir: $WORK_DIR"
     fi
-
     exit "$exit_code"
 }
 
@@ -222,7 +235,7 @@ trap 'log_warn "Received SIGINT, cleaning up..."; exit 130' INT
 trap 'log_warn "Received SIGTERM, cleaning up..."; exit 143' TERM
 
 # =============================================================================
-# NAMESPACE FUNCTIONS
+# NAMESPACE / RESTOREPOINT DISCOVERY
 # =============================================================================
 get_namespaces_with_restorepoints() {
     $CMD get restorepoints.apps.kio.kasten.io --all-namespaces \
@@ -242,58 +255,28 @@ select_random_namespace() {
 
     local ns_array
     mapfile -t ns_array <<< "$namespaces"
-    local count=${#ns_array[@]}
-    local rand=$((RANDOM % count))
-
-    echo "${ns_array[$rand]}"
+    echo "${ns_array[$((RANDOM % ${#ns_array[@]}))]}"
 }
 
-validate_namespace() {
-    local ns="$1"
-
-    if ! retry $CMD get ns "$ns" &>/dev/null; then
-        log_error "Namespace '$ns' does not exist or is not accessible"
-        exit 1
-    fi
-
-    log_debug "Namespace '$ns' exists and is accessible"
-}
-
-# =============================================================================
-# RESTOREPOINT FUNCTIONS
-# =============================================================================
 get_latest_restorepoint() {
     local ns="$1"
-    
-    local rp
-    rp=$($CMD get restorepoints.apps.kio.kasten.io -n "$ns" \
+    $CMD get restorepoints.apps.kio.kasten.io -n "$ns" \
         --sort-by=.metadata.creationTimestamp \
-        -o jsonpath='{.items[-1:].metadata.name}' 2>/dev/null || true)
-
-    echo "$rp"
-}
-
-get_restorepoint_details() {
-    local ns="$1"
-    local rp="$2"
-
-    $CMD get restorepoints.apps.kio.kasten.io "$rp" -n "$ns" \
-        -o json 2>/dev/null || true
+        -o jsonpath='{.items[-1:].metadata.name}' 2>/dev/null || true
 }
 
 # =============================================================================
-# VALIDATEACTION FUNCTIONS
+# VALIDATEACTION LIFECYCLE
 # =============================================================================
-create_validate_action() {
+# Build the ValidateAction manifest. verifyFilesPercent is emitted as an
+# integer (per the Kasten API schema), not a quoted string.
+render_validate_action() {
     local ns="$1"
     local rp="$2"
-
-    # Generate a more descriptive name based on namespace
     local safe_ns
     safe_ns=$(echo "$ns" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9-' '-' | head -c 20)
 
-    TMP_FILE=$(mktemp)
-    cat > "$TMP_FILE" <<EOF
+    cat <<EOF
 apiVersion: actions.kio.kasten.io/v1alpha1
 kind: ValidateAction
 metadata:
@@ -304,63 +287,59 @@ metadata:
     validateaction.kasten.io/source-namespace: ${ns}
 spec:
   volumeDataCheckOptions:
-    verifyFilesPercent: "${VERIFY_PERCENT}"
+    verifyFilesPercent: ${VERIFY_PERCENT}
     failFast: false
   subject:
     kind: RestorePoint
     name: ${rp}
     namespace: ${ns}
 EOF
+}
 
-    if [[ "$DRY_RUN" == "true" ]]; then
-        log_info "[DRY-RUN] Would create ValidateAction:"
-        cat "$TMP_FILE" >&2
-        rm -f "$TMP_FILE"
-        return 0
-    fi
+create_validate_action() {
+    local ns="$1"
+    local rp="$2"
+    local manifest_file
+    manifest_file=$(mktemp "$WORK_DIR/va-XXXXXX.yaml")
+    render_validate_action "$ns" "$rp" > "$manifest_file"
 
     local name
-    name=$(retry $CMD create -f "$TMP_FILE" -n "$KASTEN_NAMESPACE" -o jsonpath='{.metadata.name}')
-    rm -f "$TMP_FILE"
-    TMP_FILE=""
-
+    name=$(retry $CMD create -f "$manifest_file" -n "$KASTEN_NAMESPACE" -o jsonpath='{.metadata.name}')
+    rm -f "$manifest_file"
     echo "$name"
 }
 
+# Poll a ValidateAction. Echoes the final state on stdout; returns:
+#   0 Complete | 1 Failed | 3 Timeout
 wait_for_validation() {
     local name="$1"
     local start_time
     start_time=$(date +%s)
 
-    log_info "Monitoring ValidateAction: $name (timeout: ${TIMEOUT_SECONDS}s)"
-
     while true; do
-        local current_time
-        current_time=$(date +%s)
-        local elapsed=$((current_time - start_time))
-
+        local elapsed=$(( $(date +%s) - start_time ))
         if [[ $elapsed -ge $TIMEOUT_SECONDS ]]; then
-            log_error "Timeout exceeded after ${elapsed}s"
+            echo "Timeout"
             return 3
         fi
 
-        local status
-        status=$($CMD get validateaction.actions.kio.kasten.io "$name" -n "$KASTEN_NAMESPACE" \
-            -o jsonpath='{.status.state}' 2>/dev/null || echo "Unknown")
+        local state
+        state=$($CMD get validateaction.actions.kio.kasten.io "$name" -n "$KASTEN_NAMESPACE" \
+            -o jsonpath='{.status.state}' 2>/dev/null || echo "")
+        [[ -z "$state" ]] && state="Pending"
 
-        [[ -z "$status" ]] && status="Pending"
+        log_debug "[$name] state=$state elapsed=${elapsed}s"
 
-        local remaining=$((TIMEOUT_SECONDS - elapsed))
-        # Container-friendly logging (no carriage return)
-        log_debug "Status: $status | Elapsed: ${elapsed}s | Remaining: ${remaining}s"
-
-        if [[ "$status" == "Complete" ]]; then
-            log_info "Validation completed successfully"
-            return 0
-        elif [[ "$status" == "Failed" ]]; then
-            log_error "Validation failed"
-            return 1
-        fi
+        case "$state" in
+            Complete)
+                echo "Complete"; return 0 ;;
+            Failed|Cancelled)
+                echo "$state"; return 1 ;;
+            Pending|Running)
+                : ;;  # keep polling
+            *)
+                log_debug "[$name] unexpected state '$state', continuing to poll" ;;
+        esac
 
         sleep "$POLL_INTERVAL"
     done
@@ -368,214 +347,277 @@ wait_for_validation() {
 
 get_validation_details() {
     local name="$1"
-
-    retry $CMD get --raw "/apis/actions.kio.kasten.io/v1alpha1/namespaces/$KASTEN_NAMESPACE/validateactions/$name/details" 2>/dev/null || echo '{}'
-}
-
-display_results() {
-    local details_json="$1"
-    
-    local error_count
-    error_count=$(jq -r '.status.actionDetails.errorCount // 0' <<< "$details_json")
-
-    log_info "===== Validation Results ====="
-    
-    # Check if we have volume data check results
-    local has_results
-    has_results=$(jq -r '.status.actionDetails.volumeDataCheckResult | length // 0' <<< "$details_json")
-
-    if [[ "$has_results" -gt 0 ]]; then
-        local table_output
-        table_output=$(jq -r '
-            (.status.actionDetails.volumeDataCheckResult // [])
-            | map([
-                (.appName // "-"),
-                (.volumeName // "-"),
-                (.errCount // 0 | tostring),
-                (.stats.readFileCount // 0 | tostring),
-                (.stats.readBytes // 0 | tostring)
-            ])
-            | (["APP","VOLUME","ERRORS","FILES_READ","BYTES_READ"], (.[] | @tsv))
-            | @tsv
-        ' <<< "$details_json")
-
-        if command -v column &>/dev/null; then
-            echo "$table_output" | column -t -s $'\t'
-        else
-            echo "$table_output"
-        fi
-    else
-        log_warn "No volume data check results available"
-    fi
-
-    echo "$error_count"
-}
-
-display_errors() {
-    local details_json="$1"
-
-    log_error "===== Error Details ====="
-    
-    jq -r '
-        (.status.actionDetails.volumeDataCheckResult // [])[]
-        | select((.errCount // 0) > 0)
-        | . as $v
-        | ($v.errors // [])[]
-        | "  [\($v.appName // "-")/\($v.volumeName // "-")]: \(.)"
-    ' <<< "$details_json"
+    retry $CMD get --raw \
+        "/apis/actions.kio.kasten.io/v1alpha1/namespaces/$KASTEN_NAMESPACE/validateactions/$name/details" \
+        2>/dev/null || echo '{}'
 }
 
 delete_validate_action() {
     local name="$1"
-
-    if [[ "$CLEANUP_ON_EXIT" == "true" ]]; then
-        log_info "Cleaning up ValidateAction: $name"
-        retry $CMD delete validateaction.actions.kio.kasten.io "$name" -n "$KASTEN_NAMESPACE" --ignore-not-found
-    else
-        log_info "Keeping ValidateAction: $name (--no-cleanup specified)"
-    fi
+    log_info "Cleaning up ValidateAction: $name"
+    retry $CMD delete validateaction.actions.kio.kasten.io "$name" \
+        -n "$KASTEN_NAMESPACE" --ignore-not-found >/dev/null
 }
 
 # =============================================================================
-# MAIN VALIDATION LOGIC
+# RESULT MODELLING (one JSON object per namespace, written to $WORK_DIR)
 # =============================================================================
-validate_namespace_restorepoint() {
+# Emit a normalized result JSON object and append it to the results dir.
+emit_result() {
+    local ns="$1" rp="$2" va="$3" state="$4" duration="$5" details_json="$6"
+    local out
+    out="$WORK_DIR/results/$(echo "$ns" | tr -c 'a-zA-Z0-9-' '_').json"
+
+    jq -n \
+        --arg ns "$ns" --arg rp "$rp" --arg va "$va" --arg state "$state" \
+        --argjson dur "${duration:-0}" --argjson pct "$VERIFY_PERCENT" \
+        --argjson details "${details_json:-null}" '
+        ($details.status.actionDetails // {}) as $ad
+        | {
+            namespace: $ns,
+            restorePoint: $rp,
+            validateAction: $va,
+            state: $state,
+            verifyFilesPercent: $pct,
+            durationSeconds: $dur,
+            errorCount: ($ad.errorCount // 0),
+            volumes: [ ($ad.volumeDataCheckResult // [])[] | {
+                appName: (.appName // "-"),
+                volumeName: (.volumeName // "-"),
+                errCount: (.errCount // 0),
+                readFileCount: (.stats.readFileCount // 0),
+                readBytes: (.stats.readBytes // 0)
+            } ],
+            errors: [ ($ad.volumeDataCheckResult // [])[]
+                      | select((.errCount // 0) > 0) as $v
+                      | ($v.errors // [])[]
+                      | "[\($v.appName // "-")/\($v.volumeName // "-")] \(.)" ]
+        }' > "$out"
+}
+
+# Heuristic: a RestorePoint that was not exported in Filesystem mode fails with
+# "found 0 of the N requested snapshot IDs to verify". Optionally reclassify.
+is_non_validatable() {
+    local result_file="$1"
+    jq -e '
+        (.errors | length) > 0 and
+        (all(.errors[]; test("requested snapshot IDs to verify")))
+    ' "$result_file" >/dev/null 2>&1
+}
+
+# =============================================================================
+# CORE: validate a single namespace / restore point.
+# Always writes a result JSON to $WORK_DIR/results and returns 0 so it is safe
+# to run in a background worker pool.
+# =============================================================================
+process_one_ns() {
     local ns="$1"
     local rp="${2:-}"
+    local va="" state="" duration=0
+    local start_time; start_time=$(date +%s)
 
-    log_info "Processing namespace: $ns"
+    log_info "[$ns] Processing namespace"
 
-    # Get RestorePoint
+    # Resolve RestorePoint
     if [[ -n "$rp" ]]; then
-        log_info "Using specified RestorePoint: $rp"
-        # Verify it exists
         if ! $CMD get restorepoints.apps.kio.kasten.io "$rp" -n "$ns" &>/dev/null; then
-            log_error "RestorePoint '$rp' not found in namespace '$ns'"
-            return 1
+            log_error "[$ns] RestorePoint '$rp' not found"
+            emit_result "$ns" "$rp" "" "NotFound" 0 'null'
+            return 0
         fi
     else
         rp=$(get_latest_restorepoint "$ns")
         if [[ -z "$rp" ]]; then
-            log_warn "No RestorePoint found in namespace '$ns'"
-            return 4
+            log_warn "[$ns] No RestorePoint found"
+            emit_result "$ns" "" "" "NoRestorePoint" 0 'null'
+            return 0
         fi
-        log_info "Latest RestorePoint: $rp"
     fi
-
-    # Show RestorePoint details in verbose mode
-    if [[ "$VERBOSE" == "true" ]]; then
-        local rp_details
-        rp_details=$(get_restorepoint_details "$ns" "$rp")
-        local rp_time
-        rp_time=$(jq -r '.metadata.creationTimestamp // "unknown"' <<< "$rp_details")
-        log_debug "RestorePoint created: $rp_time"
-    fi
-
-    log_info "Verifying $VERIFY_PERCENT% of files"
-
-    # Create ValidateAction
-    VALIDATE_NAME=$(create_validate_action "$ns" "$rp")
+    log_info "[$ns] RestorePoint: $rp | verifying ${VERIFY_PERCENT}% of files"
 
     if [[ "$DRY_RUN" == "true" ]]; then
-        log_info "[DRY-RUN] Would monitor and wait for validation"
+        log_info "[$ns] [DRY-RUN] Would create ValidateAction:"
+        render_validate_action "$ns" "$rp" >&2
+        emit_result "$ns" "$rp" "" "DryRun" 0 'null'
         return 0
     fi
 
-    log_success "ValidateAction created: $VALIDATE_NAME"
+    # Create + wait
+    if ! va=$(create_validate_action "$ns" "$rp"); then
+        log_failure "[$ns] Failed to create ValidateAction"
+        emit_result "$ns" "$rp" "" "Error" 0 'null'
+        return 0
+    fi
+    log_success "[$ns] ValidateAction created: $va"
 
-    # Wait for completion
-    local wait_result=0
-    wait_for_validation "$VALIDATE_NAME" || wait_result=$?
+    local wait_state wait_rc=0
+    wait_state=$(wait_for_validation "$va") || wait_rc=$?
+    duration=$(( $(date +%s) - start_time ))
 
-    # Get and display results
     local details_json
-    details_json=$(get_validation_details "$VALIDATE_NAME")
-    local error_count
-    error_count=$(display_results "$details_json")
-
-    # Handle results
-    if [[ $wait_result -eq 3 ]]; then
-        log_failure "Validation timed out after ${TIMEOUT_SECONDS}s"
-        return 3
-    elif [[ $wait_result -ne 0 ]] || [[ "$error_count" -gt 0 ]]; then
-        log_failure "Validation FAILED with $error_count error(s)"
-        display_errors "$details_json"
-        return 1
-    else
-        log_success "Validation succeeded (no errors)"
-        delete_validate_action "$VALIDATE_NAME"
-        VALIDATE_NAME=""  # Clear so cleanup doesn't warn about it
-        return 0
+    details_json=$(get_validation_details "$va")
+    if ! jq -e . >/dev/null 2>&1 <<< "$details_json"; then
+        log_warn "[$ns] details endpoint returned a non-JSON body; treating as empty"
+        details_json='{}'
     fi
+
+    # Determine final state. A "Complete" verdict is only trusted when the
+    # details payload actually contains status.actionDetails; otherwise the
+    # result could not be confirmed (unreadable/empty body) and, since a false
+    # "pass" is the worst outcome for a backup tool, we conservatively fail.
+    local error_count details_confirmed
+    error_count=$(jq -r '.status.actionDetails.errorCount // 0' <<< "$details_json" 2>/dev/null || echo 0)
+    details_confirmed=$(jq -r 'if (.status.actionDetails) then "true" else "false" end' <<< "$details_json" 2>/dev/null || echo "false")
+
+    local final_state
+    if [[ $wait_rc -eq 3 ]]; then
+        final_state="Timeout"
+    elif [[ "$wait_state" == "Complete" && "$error_count" -eq 0 && "$details_confirmed" == "true" ]]; then
+        final_state="Complete"
+    else
+        final_state="Failed"
+        if [[ "$wait_state" == "Complete" && "$details_confirmed" != "true" ]]; then
+            log_warn "[$ns] state=Complete but validation details were unreadable; verdict could not be confirmed -> Failed"
+        fi
+    fi
+
+    emit_result "$ns" "$rp" "$va" "$final_state" "$duration" "$details_json"
+    local result_file
+    result_file="$WORK_DIR/results/$(echo "$ns" | tr -c 'a-zA-Z0-9-' '_').json"
+
+    # Optional reclassification of non-Filesystem RestorePoints
+    if [[ "$final_state" == "Failed" && "$SKIP_NON_VALIDATABLE" == "true" ]] \
+       && is_non_validatable "$result_file"; then
+        log_warn "[$ns] RestorePoint not validatable (not Filesystem-exported) -> Skipped"
+        final_state="Skipped"
+        jq '.state = "Skipped"' "$result_file" > "$result_file.tmp" && mv "$result_file.tmp" "$result_file"
+    fi
+
+    # Cleanup policy: keep the VA around on failure/timeout for investigation.
+    case "$final_state" in
+        Complete|Skipped)
+            if [[ "$CLEANUP_ON_EXIT" == "true" ]]; then
+                delete_validate_action "$va"
+            else
+                log_info "[$ns] Keeping ValidateAction $va (--no-cleanup)"
+            fi
+            log_success "[$ns] Validation $final_state ($va)" ;;
+        Timeout)
+            log_failure "[$ns] Validation timed out after ${duration}s (kept $va for review)" ;;
+        *)
+            log_failure "[$ns] Validation FAILED with ${error_count} error(s) (kept $va for review)" ;;
+    esac
+    return 0
+}
+
+# =============================================================================
+# REPORTING
+# =============================================================================
+# Aggregate all per-namespace result files into a single JSON document.
+build_report() {
+    jq -s '
+        {
+            timestamp: (now | todate),
+            summary: {
+                total:   length,
+                passed:  ([.[] | select(.state == "Complete")] | length),
+                failed:  ([.[] | select(.state == "Failed" or .state == "Timeout" or .state == "Error" or .state == "NotFound")] | length),
+                skipped: ([.[] | select(.state == "Skipped" or .state == "NoRestorePoint" or .state == "DryRun")] | length)
+            },
+            results: .
+        }' "$WORK_DIR"/results/*.json 2>/dev/null || echo '{"summary":{"total":0,"passed":0,"failed":0,"skipped":0},"results":[]}'
+}
+
+render_text_report() {
+    local report="$1"
+
+    log_info "===== Validation Results ====="
+    local table
+    table=$(jq -r '
+        (["NAMESPACE","RESTOREPOINT","STATE","ERRORS","DURATION(s)"]),
+        (.results[] | [
+            .namespace,
+            (.restorePoint // "-"),
+            .state,
+            (.errorCount | tostring),
+            (.durationSeconds | tostring)
+        ]) | @tsv' <<< "$report")
+
+    if command -v column &>/dev/null; then
+        echo "$table" | column -t -s $'\t' >&2
+    else
+        echo "$table" >&2
+    fi
+
+    # Per-volume error detail for failures
+    jq -r '.results[] | select((.errors | length) > 0)
+           | .errors[] | "  " + .' <<< "$report" >&2 || true
+
+    local total passed failed skipped
+    total=$(jq -r '.summary.total'   <<< "$report")
+    passed=$(jq -r '.summary.passed'  <<< "$report")
+    failed=$(jq -r '.summary.failed'  <<< "$report")
+    skipped=$(jq -r '.summary.skipped' <<< "$report")
+    log_info "===== Summary: total=$total passed=$passed failed=$failed skipped=$skipped ====="
+}
+
+# =============================================================================
+# WORKER POOL (parallel --all)
+# =============================================================================
+run_all() {
+    local namespaces
+    mapfile -t namespaces < <(get_namespaces_with_restorepoints)
+
+    if [[ ${#namespaces[@]} -eq 0 ]]; then
+        log_warn "No namespaces found with RestorePoints"
+        exit 4
+    fi
+
+    log_info "Validating ${#namespaces[@]} namespace(s), up to $MAX_CONCURRENCY in parallel"
+
+    local ns
+    for ns in "${namespaces[@]}"; do
+        # Throttle: wait for a free slot before launching the next worker.
+        while (( $(jobs -rp | wc -l) >= MAX_CONCURRENCY )); do
+            wait -n 2>/dev/null || true
+        done
+        process_one_ns "$ns" "" &
+    done
+    wait  # drain remaining workers
+
+    log_debug "All workers finished"
 }
 
 # =============================================================================
 # ARGUMENT PARSING
 # =============================================================================
+NAMESPACE=""
 parse_args() {
     local positional=()
     local validate_all=false
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            -h|--help)
-                usage
-                exit 0
-                ;;
-            -V|--version)
-                version
-                exit 0
-                ;;
-            -v|--verbose)
-                VERBOSE=true
-                shift
-                ;;
-            -n|--dry-run)
-                DRY_RUN=true
-                shift
-                ;;
-            -r|--restorepoint)
-                SPECIFIED_RESTOREPOINT="$2"
-                shift 2
-                ;;
-            -p|--percent)
-                VERIFY_PERCENT="$2"
-                shift 2
-                ;;
-            -t|--timeout)
-                TIMEOUT_SECONDS="$2"
-                shift 2
-                ;;
-            -k|--kasten-ns)
-                KASTEN_NAMESPACE="$2"
-                shift 2
-                ;;
-            --no-cleanup)
-                CLEANUP_ON_EXIT=false
-                shift
-                ;;
-            --all)
-                validate_all=true
-                shift
-                ;;
-            --)
-                shift
-                positional+=("$@")
-                break
-                ;;
-            -*)
-                log_error "Unknown option: $1"
-                usage
-                exit 2
-                ;;
-            *)
-                positional+=("$1")
-                shift
-                ;;
+            -h|--help)            usage; exit 0 ;;
+            -V|--version)         version; exit 0 ;;
+            -v|--verbose)         VERBOSE=true; shift ;;
+            -n|--dry-run)         DRY_RUN=true; shift ;;
+            -r|--restorepoint)    SPECIFIED_RESTOREPOINT="$2"; shift 2 ;;
+            -p|--percent)         VERIFY_PERCENT="$2"; shift 2 ;;
+            -t|--timeout)         TIMEOUT_SECONDS="$2"; shift 2 ;;
+            -k|--kasten-ns)       KASTEN_NAMESPACE="$2"; shift 2 ;;
+            -c|--concurrency)     MAX_CONCURRENCY="$2"; shift 2 ;;
+            -o|--output)          OUTPUT_FORMAT="$2"; shift 2 ;;
+            --report)             REPORT_FILE="$2"; shift 2 ;;
+            --skip-non-validatable) SKIP_NON_VALIDATABLE=true; shift ;;
+            --no-cleanup)         CLEANUP_ON_EXIT=false; shift ;;
+            --all)                validate_all=true; shift ;;
+            --)                   shift; positional+=("$@"); break ;;
+            -*)                   log_error "Unknown option: $1"; usage; exit 2 ;;
+            *)                    positional+=("$1"); shift ;;
         esac
     done
 
-    # Handle positional arguments
     if [[ "$validate_all" == "true" ]]; then
         NAMESPACE="__ALL__"
     elif [[ ${#positional[@]} -gt 0 ]]; then
@@ -593,68 +635,66 @@ main() {
 
     log_info "Kasten ValidateAction Script v$VERSION"
     [[ "$DRY_RUN" == "true" ]] && log_warn "DRY-RUN MODE - No changes will be made"
-    [[ "$VERBOSE" == "true" ]] && log_debug "Verbose mode enabled"
 
-    # Check dependencies
     check_dependencies
-
-    # Validate inputs
     validate_inputs
 
-    # Verify Kasten namespace exists
+    WORK_DIR=$(mktemp -d)
+    mkdir -p "$WORK_DIR/results"
+
     if ! $CMD get ns "$KASTEN_NAMESPACE" &>/dev/null; then
         log_error "Kasten namespace '$KASTEN_NAMESPACE' not found. Is Kasten K10 installed?"
         exit 1
     fi
 
-    # Handle different modes
-    local overall_result=0
-
+    # Dispatch
     if [[ "$NAMESPACE" == "__ALL__" ]]; then
-        # Validate all namespaces
-        log_info "Validating all namespaces with RestorePoints"
-        local namespaces
-        namespaces=$(get_namespaces_with_restorepoints)
-
-        if [[ -z "$namespaces" ]]; then
-            log_warn "No namespaces found with RestorePoints"
-            exit 4
-        fi
-
-        local success_count=0
-        local fail_count=0
-        local skip_count=0
-
-        while IFS= read -r ns; do
-            local result=0
-            validate_namespace_restorepoint "$ns" "" || result=$?
-            
-            case $result in
-                0) ((success_count++)) ;;
-                4) ((skip_count++)) ;;
-                *) ((fail_count++)); overall_result=1 ;;
-            esac
-            echo "---"
-        done <<< "$namespaces"
-
-        log_info "===== Summary ====="
-        log_info "Successful: $success_count | Failed: $fail_count | Skipped: $skip_count"
-
+        run_all
     elif [[ -n "$NAMESPACE" ]]; then
-        # Validate specific namespace
-        validate_namespace "$NAMESPACE"
-        validate_namespace_restorepoint "$NAMESPACE" "$SPECIFIED_RESTOREPOINT" || overall_result=$?
-
+        if ! retry $CMD get ns "$NAMESPACE" &>/dev/null; then
+            log_error "Namespace '$NAMESPACE' does not exist or is not accessible"
+            exit 1
+        fi
+        process_one_ns "$NAMESPACE" "$SPECIFIED_RESTOREPOINT"
     else
-        # Random namespace selection
-        log_info "🎲 Selecting random namespace with RestorePoints..."
+        log_info "Selecting a random namespace with RestorePoints..."
         NAMESPACE=$(select_random_namespace)
         log_info "Selected namespace: $NAMESPACE"
-        validate_namespace_restorepoint "$NAMESPACE" "$SPECIFIED_RESTOREPOINT" || overall_result=$?
+        process_one_ns "$NAMESPACE" "$SPECIFIED_RESTOREPOINT"
     fi
 
-    exit $overall_result
+    # Build + emit report
+    local report
+    report=$(build_report)
+
+    if [[ "$OUTPUT_FORMAT" == "json" ]]; then
+        echo "$report"                       # machine-readable, on stdout
+    else
+        render_text_report "$report"
+    fi
+
+    if [[ -n "$REPORT_FILE" ]]; then
+        echo "$report" > "$REPORT_FILE"
+        log_info "Report written to $REPORT_FILE"
+    fi
+
+    # Exit code from the aggregated summary
+    local total passed failed no_rp had_timeout
+    total=$(jq  -r '.summary.total'  <<< "$report")
+    passed=$(jq -r '.summary.passed' <<< "$report")
+    failed=$(jq -r '.summary.failed' <<< "$report")
+    no_rp=$(jq  -r '[.results[] | select(.state == "NoRestorePoint")] | length' <<< "$report")
+    had_timeout=$(jq -r '[.results[] | select(.state == "Timeout")] | length' <<< "$report")
+
+    # Nothing could be validated because no RestorePoints exist -> exit 4
+    if [[ "$passed" -eq 0 && "$failed" -eq 0 && "$no_rp" -gt 0 && "$no_rp" -eq "$total" ]]; then
+        exit 4
+    fi
+    if [[ "$failed" -gt 0 ]]; then
+        [[ "$passed" -eq 0 && "$had_timeout" -gt 0 && "$failed" -eq "$had_timeout" ]] && exit 3
+        exit 1
+    fi
+    exit 0
 }
 
-# Run main
 main "$@"

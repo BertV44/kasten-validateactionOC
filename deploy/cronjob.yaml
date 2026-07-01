@@ -1,0 +1,60 @@
+# Scheduled, at-scale backup validation for AIR-GAPPED / disconnected clusters.
+#
+# The container pulls ONLY from your internal registry and makes no internet
+# access at run time. Build and mirror the image first (see deploy/Dockerfile
+# and the "Air-gapped clusters" section of the README), then set `image` below
+# to your internal registry reference.
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: kasten-validate
+  namespace: kasten-io
+spec:
+  schedule: "0 2 * * *"          # nightly at 02:00
+  concurrencyPolicy: Forbid       # never overlap two validation runs
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 5
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 10800  # hard ceiling for the whole run (3h)
+      template:
+        spec:
+          serviceAccountName: kasten-validate
+          restartPolicy: Never
+          # Pull secret for the internal registry (uncomment if required).
+          # imagePullSecrets:
+          #   - name: internal-registry
+          securityContext:
+            runAsNonRoot: true
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: validate
+              # MUST be an image on your internal registry (no public pulls).
+              image: internal-registry.example.com/kasten-validate:3.0.0
+              imagePullPolicy: IfNotPresent
+              args: ["--all", "-o", "json", "--report", "/reports/latest.json"]
+              env:
+                - name: VERIFY_PERCENT
+                  value: "50"          # sample 50% of files to bound runtime
+                - name: TIMEOUT_SECONDS
+                  value: "3600"        # per-namespace timeout
+                - name: MAX_CONCURRENCY
+                  value: "4"           # parallel validations
+                - name: SKIP_NON_VALIDATABLE
+                  value: "true"        # non-Filesystem RPs -> Skipped, not Failed
+              volumeMounts:
+                - name: reports
+                  mountPath: /reports
+              resources:
+                requests:
+                  cpu: 100m
+                  memory: 128Mi
+                limits:
+                  cpu: "1"
+                  memory: 512Mi
+          volumes:
+            - name: reports
+              emptyDir: {}

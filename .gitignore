@@ -1,0 +1,2 @@
+# Vendored jq binary for offline image builds (fetch locally, do not commit)
+deploy/jq
